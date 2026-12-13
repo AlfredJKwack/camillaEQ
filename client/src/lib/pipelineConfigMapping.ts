@@ -135,20 +135,21 @@ export function pipelineConfigToCamillaDSP(
     }
   }
 
-  // Build pipeline: one Filter step per channel with all filter names (v3-compatible)
-  // This matches what extractEqBandsFromConfig() expects
-  const pipelineSteps: any[] = [
-    {
-      type: 'Filter',
-      channels: [0],
-      names: filterNames,
-    },
-    {
-      type: 'Filter',
-      channels: [1],
-      names: filterNames,
-    },
-  ];
+  // Build pipeline: one Filter step covering both channels.
+  //
+  // This used to emit a step per channel ([0] then [1]), which made a saved
+  // preset come back with the EQ duplicated per channel. A single step with
+  // channels [0, 1] is what camillaEQ itself writes and what
+  // extractEqBandsFromConfig() expects.
+  const pipelineSteps: any[] = filterNames.length
+    ? [
+        {
+          type: 'Filter',
+          channels: [0, 1],
+          names: filterNames,
+        },
+      ]
+    : [];
 
   // Build final config
   const config: CamillaDSPConfig = {
@@ -194,9 +195,10 @@ export function pipelineConfigToCamillaDSP(
  * Convert CamillaDSP config to pipeline-config format
  * 
  * Extracts:
- * - Filter definitions (Biquad only)
- * - Preamp gain (from mixers if present)
- * - Ignores pipeline routing, devices, etc.
+ * - The full pipeline (steps, channels, filter order) as the extended format
+ * - All filter definitions, not just Biquads
+ * - Mixers and processors
+ * - `filterArray` as well, for older readers of this format
  */
 export function camillaDSPToPipelineConfig(
   config: CamillaDSPConfig,
@@ -260,5 +262,16 @@ export function camillaDSPToPipelineConfig(
   return {
     configName,
     filterArray,
+    // Extended format: carries the real pipeline so loading does not have to
+    // guess. Without these, `pipelineConfigToCamillaDSP` falls back to the
+    // legacy branch and emits one Filter step per channel, duplicating the EQ.
+    ...(config.title ? { title: config.title } : {}),
+    ...(config.description ? { description: config.description } : {}),
+    ...(config.filters ? { filters: JSON.parse(JSON.stringify(config.filters)) } : {}),
+    ...(config.mixers ? { mixers: JSON.parse(JSON.stringify(config.mixers)) } : {}),
+    ...((config as any).processors
+      ? { processors: JSON.parse(JSON.stringify((config as any).processors)) }
+      : {}),
+    ...(config.pipeline ? { pipeline: JSON.parse(JSON.stringify(config.pipeline)) } : {}),
   };
 }

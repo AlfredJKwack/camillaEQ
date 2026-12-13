@@ -28,11 +28,16 @@ describe('pipelineConfigMapping', () => {
       // Should have preamp mixer
       expect(result.mixers).toHaveProperty('preamp');
       
-      // Should have pipeline with mixer + 2 filter steps
-      expect(result.pipeline).toHaveLength(3);
+      // Should have pipeline with mixer + ONE filter step covering both channels.
+      // A step per channel ([0] then [1]) was the old behaviour and duplicated
+      // the EQ whenever a legacy preset was loaded.
+      expect(result.pipeline).toHaveLength(2);
       expect(result.pipeline[0]).toMatchObject({ type: 'Mixer', name: 'preamp' });
-      expect(result.pipeline[1]).toMatchObject({ type: 'Filter', channels: [0] });
-      expect(result.pipeline[2]).toMatchObject({ type: 'Filter', channels: [1] });
+      expect(result.pipeline[1]).toMatchObject({
+        type: 'Filter',
+        channels: [0, 1],
+        names: ['Filter01'],
+      });
     });
 
     it('should handle extended format with full pipeline', () => {
@@ -210,6 +215,44 @@ describe('pipelineConfigMapping', () => {
 
       // Check volume placeholder
       expect(result.filterArray[3]).toHaveProperty('Volume');
+    });
+
+    it('round-trips the pipeline without duplicating filters per channel', () => {
+      const original: CamillaDSPConfig = {
+        devices: {
+          samplerate: 48000,
+          chunksize: 1024,
+          capture: { type: 'Alsa', channels: 2, device: 'hw:Loopback,1,0', format: 'S32_LE' },
+          playback: { type: 'Alsa', channels: 2, device: 'hw:CARD=Headphones,DEV=0', format: 'S16_LE' },
+        },
+        filters: {
+          EQ1: { type: 'Biquad', parameters: { type: 'Peaking', freq: 100, q: 1.0, gain: 2.0 } },
+          EQ2: { type: 'Biquad', parameters: { type: 'Peaking', freq: 4000, q: 1.5, gain: -3.0 } },
+        },
+        mixers: {},
+        pipeline: [
+          { type: 'Filter', channels: [0, 1], names: ['EQ1', 'EQ2'] },
+        ],
+      };
+
+      // Save then load, as the presets page does.
+      const saved = camillaDSPToPipelineConfig(original, 'Round trip');
+      const loaded = pipelineConfigToCamillaDSP(saved, original);
+
+      // Structure survives: one step, both channels, both filters in order.
+      expect(loaded.pipeline).toHaveLength(1);
+      expect(loaded.pipeline[0]).toMatchObject({
+        type: 'Filter',
+        channels: [0, 1],
+        names: ['EQ1', 'EQ2'],
+      });
+
+      // Definitions survive unchanged.
+      expect(loaded.filters).toEqual(original.filters);
+
+      // The regression: no per-channel duplication of the filter steps.
+      const filterSteps = loaded.pipeline.filter((s: any) => s.type === 'Filter');
+      expect(filterSteps).toHaveLength(1);
     });
 
     it('should ignore non-Biquad filters', () => {
