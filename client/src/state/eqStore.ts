@@ -310,6 +310,322 @@ export async function toggleBandEnabled(index: number): Promise<void> {
   }
 }
 
+// ─── Add band ──────────────────────────────────────────────────────────────
+
+/** Preferred centre frequencies for a new band, in priority order. */
+const ADD_BAND_SPREAD_HZ = [60, 200, 800, 3000, 8000, 14000];
+
+/** Smallest existing filter name of the form EQ<n> that is unused. */
+function nextFilterName(config: CamillaDSPConfig): string {
+  const existing = new Set(Object.keys(config.filters ?? {}));
+  let n = 1;
+  while (existing.has(`EQ${n}`)) n += 1;
+  return `EQ${n}`;
+}
+
+/** First spread frequency not already occupied (within 5% or 5 Hz). */
+function nextFreeFrequency(currentBands: EqBand[]): number {
+  const used = currentBands.map((b) => Math.round(b.freq));
+  for (const candidate of ADD_BAND_SPREAD_HZ) {
+    const tolerance = Math.max(5, candidate * 0.05);
+    if (!used.some((f) => Math.abs(f - candidate) <= tolerance)) return candidate;
+  }
+  return 1000;
+}
+
+/**
+ * Create a new neutral Peaking band and add it to the pipeline.
+ *
+ * `applyEqBandsToConfig` only updates filters that already exist, so the filter
+ * definition and its Filter pipeline step must be created here first.
+ *
+ * Returns the new band's index, or null when there is nothing to edit.
+ */
+export function addBand(freq?: number): number | null {
+  const dspInstance = getDspInstance();
+  if (!dspInstance || !lastConfig || !extractedData) {
+    console.error('Cannot add band: no DSP instance or config');
+    return null;
+  }
+
+  try {
+    const updatedConfig = JSON.parse(JSON.stringify(lastConfig)) as CamillaDSPConfig;
+    const filterName = nextFilterName(updatedConfig);
+    const centre = clampFreqHz(freq ?? nextFreeFrequency(get(bands)));
+
+    updatedConfig.filters = updatedConfig.filters ?? {};
+    (updatedConfig.filters as Record<string, unknown>)[filterName] = {
+      type: 'Biquad',
+      parameters: { type: 'Peaking', freq: centre, q: 1.0, gain: 0 },
+    };
+
+    updatedConfig.pipeline = [
+      ...(updatedConfig.pipeline ?? []),
+      { type: 'Filter', channels: [0, 1], names: [filterName] } as never,
+    ];
+
+    dspInstance.config = updatedConfig as never;
+    lastConfig = updatedConfig;
+
+    const extracted = extractEqBandsFromConfig(updatedConfig);
+    extractedData = extracted;
+    bands.set(extracted.bands);
+    filterNames.set(extracted.filterNames);
+    bandOrderNumbers.set(extracted.orderNumbers);
+
+    debouncedUpload.call();
+
+    const index = extracted.filterNames.indexOf(filterName);
+    return index >= 0 ? index : extracted.bands.length - 1;
+  } catch (error) {
+    console.error('Error adding band:', error);
+    uploadStatus.set({
+      state: 'error',
+      message: error instanceof Error ? error.message : 'Failed to add band',
+    });
+    return null;
+  }
+}
+
+// ─── Remove band ───────────────────────────────────────────────────────────
+
+/**
+ * Delete the band at `index`: drop its filter definition and remove it from
+ * every Filter pipeline step, deleting steps left with no names.
+ *
+ * Returns true when the band was removed and an upload queued.
+ */
+export function removeBand(index: number): boolean {
+  const dspInstance = getDspInstance();
+  if (!dspInstance || !lastConfig || !extractedData) {
+    console.error('Cannot remove band: no DSP instance or config');
+    return false;
+  }
+
+  const filterName = extractedData.filterNames[index];
+  if (!filterName) {
+    console.error(`No filter name found for band index ${index}`);
+    return false;
+  }
+
+  try {
+    const updatedConfig = JSON.parse(JSON.stringify(lastConfig)) as CamillaDSPConfig;
+
+    // Drop the filter definition
+    if (updatedConfig.filters) {
+      delete (updatedConfig.filters as Record<string, unknown>)[filterName];
+    }
+
+    // Remove it from every Filter step; steps with no names left are dropped
+    const steps = (updatedConfig.pipeline ?? []) as unknown as Array<Record<string, unknown>>;
+    const kept: Array<Record<string, unknown>> = [];
+    for (const step of steps) {
+      const names = step.names as string[] | undefined;
+      if (step.type === 'Filter' && Array.isArray(names) && names.includes(filterName)) {
+        const remaining = names.filter((n) => n !== filterName);
+        if (remaining.length === 0) continue; // whole step goes away
+        kept.push({ ...step, names: remaining });
+      } else {
+        kept.push(step);
+      }
+    }
+    updatedConfig.pipeline = kept as never;
+
+    dspInstance.config = updatedConfig as never;
+    lastConfig = updatedConfig;
+
+    const extracted = extractEqBandsFromConfig(updatedConfig);
+    extractedData = extracted;
+    bands.set(extracted.bands);
+    filterNames.set(extracted.filterNames);
+    bandOrderNumbers.set(extracted.orderNumbers);
+
+    if (get(selectedBandIndex) === index) {
+      selectedBandIndex.set(null);
+    }
+
+    debouncedUpload.call();
+    return true;
+  } catch (error) {
+    console.error('Error removing band:', error);
+    uploadStatus.set({
+      state: 'error',
+      message: error instanceof Error ? error.message : 'Failed to remove band',
+    });
+    return false;
+  }
+}
+
+// ─── Band lookup / block-scoped editing (used by the settings dialog) ──────
+
+/** Index of the band backed by `filterName`, or -1. */
+export function bandIndexForName(filterName: string): number {
+  return get(filterNames).indexOf(filterName);
+}
+
+/** Set one parameter of the band backed by `filterName`. */
+export function setBandParamByName(
+  filterName: string,
+  param: 'freq' | 'q' | 'gain',
+  value: number
+): void {
+  const index = bandIndexForName(filterName);
+  if (index < 0) return;
+  if (param === 'freq') setBandFreq(index, value);
+  else if (param === 'q') setBandQ(index, value);
+  else setBandGain(index, value);
+}
+
+/** Remove the band backed by `filterName`. */
+export function removeBandByName(filterName: string): boolean {
+  const index = bandIndexForName(filterName);
+  if (index < 0) return false;
+  return removeBand(index);
+}
+
+/**
+ * Append a new band of `biquadType` to the existing Filter step at `stepIndex`.
+ *
+ * `addBand` always creates a new pipeline step; the settings dialog adds to the
+ * block the user is looking at, so the name is appended to that step instead.
+ */
+export function addBandToStep(stepIndex: number, biquadType = 'Peaking'): boolean {
+  const dspInstance = getDspInstance();
+  if (!dspInstance || !lastConfig || !extractedData) {
+    console.error('Cannot add band: no DSP instance or config');
+    return false;
+  }
+
+  try {
+    const updatedConfig = JSON.parse(JSON.stringify(lastConfig)) as CamillaDSPConfig;
+    const pipeline = (updatedConfig.pipeline ?? []) as unknown as Array<Record<string, unknown>>;
+    const step = pipeline[stepIndex];
+    if (!step || step.type !== 'Filter') {
+      console.error(`Pipeline step ${stepIndex} is not a Filter step`);
+      return false;
+    }
+
+    const filterName = nextFilterName(updatedConfig);
+    const gainCapable = ['Peaking', 'Lowshelf', 'Highshelf', 'LowShelf', 'HighShelf']
+      .includes(biquadType);
+
+    updatedConfig.filters = updatedConfig.filters ?? {};
+    (updatedConfig.filters as Record<string, unknown>)[filterName] = {
+      type: 'Biquad',
+      parameters: {
+        type: biquadType,
+        freq: nextFreeFrequency(get(bands)),
+        q: 1.0,
+        ...(gainCapable ? { gain: 0 } : {}),
+      },
+    };
+
+    const names = (step.names as string[] | undefined) ?? [];
+    step.names = [...names, filterName];
+    updatedConfig.pipeline = pipeline as never;
+
+    dspInstance.config = updatedConfig as never;
+    lastConfig = updatedConfig;
+
+    const extracted = extractEqBandsFromConfig(updatedConfig);
+    extractedData = extracted;
+    bands.set(extracted.bands);
+    filterNames.set(extracted.filterNames);
+    bandOrderNumbers.set(extracted.orderNumbers);
+    debouncedUpload.call();
+    return true;
+  } catch (error) {
+    console.error('Error adding band to step:', error);
+    uploadStatus.set({
+      state: 'error',
+      message: error instanceof Error ? error.message : 'Failed to add band',
+    });
+    return false;
+  }
+}
+
+// ─── Add band with no Filter block yet ─────────────────────────────────────
+
+/**
+ * Add a band when the pipeline has no Filter step at all.
+ *
+ * `addBandToStep` needs an existing step to append to, so a config that has only
+ * (or no) mixers shows "No filter blocks in the pipeline" and cannot be edited
+ * from the dialog at all. This creates the step, then delegates.
+ *
+ * Returns the index of the new step, or null on failure.
+ */
+export function addBandCreatingStep(biquadType = 'Peaking'): number | null {
+  const dspInstance = getDspInstance();
+  if (!dspInstance || !lastConfig) {
+    console.error('Cannot add band: no DSP instance or config');
+    return null;
+  }
+
+  try {
+    const updatedConfig = JSON.parse(JSON.stringify(lastConfig)) as CamillaDSPConfig;
+    const pipeline = (updatedConfig.pipeline ?? []) as unknown as Array<Record<string, unknown>>;
+
+    pipeline.push({
+      type: 'Filter',
+      channels: [0, 1],
+      names: [],
+      description: null,
+      bypassed: false,
+    } as never);
+
+    updatedConfig.pipeline = pipeline as never;
+
+    // Commit the step first so addBandToStep sees it.
+    dspInstance.config = updatedConfig as never;
+    lastConfig = updatedConfig;
+
+    const stepIndex = pipeline.length - 1;
+    if (!addBandToStep(stepIndex, biquadType)) return null;
+    return stepIndex;
+  } catch (error) {
+    console.error('Error creating filter step:', error);
+    uploadStatus.set({
+      state: 'error',
+      message: error instanceof Error ? error.message : 'Failed to create filter step',
+    });
+    return null;
+  }
+}
+
+/**
+ * Add a Peaking band wherever it fits: append to the last Filter step, or
+ * create one if the pipeline has none yet.
+ *
+ * Returns the index of the band, or null on failure.
+ */
+export function addPeakingBandAnywhere(): number | null {
+  const dspInstance = getDspInstance();
+  if (!dspInstance || !lastConfig) {
+    console.error('Cannot add band: no DSP instance or config');
+    return null;
+  }
+
+  const pipeline = (lastConfig.pipeline ?? []) as unknown as Array<Record<string, unknown>>;
+  let lastFilterStep = -1;
+  for (let i = pipeline.length - 1; i >= 0; i -= 1) {
+    if (pipeline[i]?.type === 'Filter') {
+      lastFilterStep = i;
+      break;
+    }
+  }
+
+  if (lastFilterStep === -1) {
+    addBandCreatingStep('Peaking');
+  } else {
+    addBandToStep(lastFilterStep, 'Peaking');
+  }
+
+  // The new band is last in pipeline order.
+  const names = get(filterNames);
+  return names.length ? names.length - 1 : null;
+}
+
 // ─── MVP-31: Solo session state ────────────────────────────────────────────
 
 let soloSessionActive = false;

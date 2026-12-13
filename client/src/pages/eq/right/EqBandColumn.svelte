@@ -11,7 +11,9 @@
     selectBand,
     startSoloSession,
     soloActiveBandIndex,
+    removeBand,
   } from '../../../state/eqStore';
+  import { openBandDialog } from '../../../state/bandDialogStore';
   import {
     showFaderTooltip,
     updateFaderTooltipPosition,
@@ -25,6 +27,20 @@
   export let orderNumber: number;
   export let filterName: string;
   export let selected: boolean;
+
+  /** Open the filter settings dialog for this band. */
+  function handleEditBand(event: MouseEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    openBandDialog(filterName);
+  }
+
+  /** Delete this band outright — no confirmation, by design. */
+  function handleDeleteBand(event: MouseEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    removeBand(bandIndex);
+  }
   
   function handleFaderPointerDown(event: PointerEvent) {
     if (!band.enabled) {
@@ -145,6 +161,16 @@
     <div class="order-icon">
       <BandOrderIcon position={orderNumber} title={filterName} />
     </div>
+
+    <button
+      type="button"
+      class="band-delete-btn"
+      aria-label="Delete band {bandIndex + 1}"
+      title="Delete band {bandIndex + 1}"
+      on:click|stopPropagation={handleDeleteBand}
+    >
+      ×
+    </button>
   </div>
 
   <div class="band-middle">
@@ -170,6 +196,18 @@
           ></div>
         </div>
       </div>
+    </div>
+    <!-- Edit sits at the foot of the fader, far from delete -->
+    <div class="band-edit-row">
+      <button
+        type="button"
+        class="band-settings-btn"
+        aria-label="Edit band {bandIndex + 1}"
+        title="Edit band {bandIndex + 1}"
+        on:click|stopPropagation={handleEditBand}
+      >
+        ⚙
+      </button>
     </div>
   </div>
 
@@ -231,6 +269,10 @@
     justify-content: stretch;
     min-height: 0;
     height: 100%;
+    position: relative;
+    /* leaves room for the edit button below the fader */
+    padding-bottom: 26px;
+    box-sizing: border-box;
   }
 
   .band-bottom {
@@ -280,6 +322,76 @@
     width: 21px;
     height: 21px;
     cursor: pointer;
+  }
+
+  /*
+   * Edit sits at the foot of the fader. Absolute so it never resizes the fader,
+   * and physically separated from delete at the top of the column.
+   */
+  .band-edit-row {
+    position: absolute;
+    left: 50%;
+    bottom: 2px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+  }
+
+  /* Band settings: opens the filter dialog for this band */
+  .band-settings-btn {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--foreground, inherit);
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.5;
+    transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .band-column:hover .band-settings-btn {
+    opacity: 0.85;
+  }
+
+  .band-settings-btn:hover,
+  .band-settings-btn:focus-visible {
+    opacity: 1;
+    color: var(--accent, #5b9dd9);
+    border-color: var(--accent, #5b9dd9);
+    outline: none;
+  }
+
+  /* Delete sits next to edit; dim until hover so it is hard to hit by accident */
+  .band-delete-btn {
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--foreground, inherit);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.25;
+    transition: opacity 120ms ease, color 120ms ease;
+  }
+
+  .band-column:hover .band-delete-btn {
+    opacity: 0.6;
+  }
+
+  .band-delete-btn:hover,
+  .band-delete-btn:focus-visible {
+    opacity: 1;
+    color: #e06666;
+    outline: none;
   }
 
   .gain-fader {

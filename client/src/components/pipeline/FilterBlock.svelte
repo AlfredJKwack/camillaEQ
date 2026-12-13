@@ -2,6 +2,7 @@
   import { createEventDispatcher } from 'svelte';
   import FilterIcon from '../icons/FilterIcons.svelte';
   import KnobDial from '../KnobDial.svelte';
+  import ParamValueInput from './ParamValueInput.svelte';
   import type { FilterBlockVm } from '../../lib/pipelineViewModel';
 
   export let block: FilterBlockVm;
@@ -47,6 +48,11 @@
   
   function handleAddFilter() {
     dispatch('addFilter', { blockId: block.blockId, biquadType: selectedBiquadType });
+  }
+
+  /** Typed value -> same event the knob emits. */
+  function commitParam(filterName: string, param: 'freq' | 'q' | 'gain', value: number) {
+    dispatch('updateFilterParam', { filterName, param, value });
   }
   
   function toggleAddFilterDropdown() {
@@ -261,6 +267,7 @@
           <div
             class="filter-row-wrapper"
             class:is-dragging={rowDragState?.filterName === filter.name}
+            data-filter-name={filter.name}
           >
             <!-- Row line (handle + row content) -->
             <div class="filter-row-line">
@@ -365,7 +372,15 @@
                             }
                           }}
                         />
-                        <span class="control-value">{(filter.freq ?? 1000).toFixed(0)} Hz</span>
+                        <ParamValueInput
+                          value={filter.freq ?? 1000}
+                          decimals={0}
+                          suffix="Hz"
+                          min={10}
+                          max={20000}
+                          disabled={filter.disabled}
+                          on:commit={(e) => commitParam(filter.name, 'freq', e.detail)}
+                        />
                       </div>
                       
                       <!-- Q knob -->
@@ -385,7 +400,14 @@
                             }
                           }}
                         />
-                        <span class="control-value">{(filter.q ?? 1.0).toFixed(1)}</span>
+                        <ParamValueInput
+                          value={filter.q ?? 1.0}
+                          decimals={1}
+                          min={0.1}
+                          max={20}
+                          disabled={filter.disabled}
+                          on:commit={(e) => commitParam(filter.name, 'q', e.detail)}
+                        />
                       </div>
                       
                       <!-- Gain knob (only for gain-capable types) -->
@@ -408,7 +430,15 @@
                               }
                             }}
                           />
-                          <span class="control-value">{(filter.gain ?? 0).toFixed(1)} dB</span>
+                          <ParamValueInput
+                            value={filter.gain ?? 0}
+                            decimals={1}
+                            suffix="dB"
+                            min={-24}
+                            max={24}
+                            disabled={filter.disabled}
+                            on:commit={(e) => commitParam(filter.name, 'gain', e.detail)}
+                          />
                         </div>
                       {/if}
                     </div>

@@ -4,6 +4,7 @@
   import {
     bands,
     bandOrderNumbers,
+    filterNames,
     selectedBandIndex,
     sumCurvePath,
     perBandCurvePaths,
@@ -40,6 +41,7 @@
     type SpectrumVizController,
   } from '../spectrum/spectrumVizController';
   import EqTokensLayer from '../../../ui/tokens/EqTokensLayer.svelte';
+  import { openBandDialog } from '../../../state/bandDialogStore';
   import { calculateBandwidthMarkers } from '../../../dsp/bandwidthMarkers';
   import {
     generatePeakingFillPath,
@@ -571,6 +573,10 @@
         on:tokenPointerMove={(e) => handleTokenPointerMove(e.detail.event)}
         on:tokenPointerUp={(e) => handleTokenPointerUp(e.detail.event)}
         on:tokenWheel={(e) => handleTokenWheel(e.detail.event, e.detail.bandIndex)}
+        on:tokenDoubleClick={(e) => {
+          const name = $filterNames[e.detail.bandIndex];
+          if (name) openBandDialog(name);
+        }}
       />
     </svg>
   </div>

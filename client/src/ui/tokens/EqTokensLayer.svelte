@@ -25,6 +25,7 @@
     tokenPointerMove: { event: PointerEvent };
     tokenPointerUp: { event: PointerEvent };
     tokenWheel: { bandIndex: number; event: WheelEvent };
+    tokenDoubleClick: { bandIndex: number };
   }>();
 
   // Event handlers that dispatch to parent
@@ -34,6 +35,12 @@
 
   function handleTokenPointerMove(event: PointerEvent) {
     dispatch('tokenPointerMove', { event });
+  }
+
+  /** Double-click a token to open its editor. */
+  function handleTokenDoubleClick(event: MouseEvent, bandIndex: number) {
+    event.stopPropagation();
+    dispatch('tokenDoubleClick', { bandIndex });
   }
 
   function handleTokenPointerUp(event: PointerEvent) {
@@ -145,6 +152,7 @@
         on:pointermove={handleTokenPointerMove}
         on:pointerup={handleTokenPointerUp}
         on:wheel={(e) => handleTokenWheel(e, i)}
+        on:dblclick={(e) => handleTokenDoubleClick(e, i)}
       />
       
       <!-- Token ring (visible 3px ring: 20px outer, 17px inner) -->
