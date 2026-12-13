@@ -26,6 +26,9 @@ function createRouter() {
 }
 
 function getCurrentRoute(): Route {
+  // Guard for non-browser environments (tests, SSR) before touching window.
+  if (typeof window === 'undefined') return '/connect';
+
   const hash = window.location.hash.slice(1);
   
   // Default routing logic:

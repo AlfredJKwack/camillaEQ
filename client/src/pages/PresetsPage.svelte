@@ -3,8 +3,10 @@
   import { getDspInstance, dspConfig, updateConfig } from '../state/dspStore';
   import { pipelineConfigToCamillaDSP, camillaDSPToPipelineConfig, type PipelineConfig } from '../lib/pipelineConfigMapping';
   import { initializeFromConfig } from '../state/eqStore';
-  import { listConfigs, getConfig, putConfig, type ConfigMetadata } from '../lib/api';
+  import { listConfigs, getConfig, putConfig, renameConfig, deleteConfig, exportConfigs, importConfigs, searchAutoEq, addAutoEqPreset, type ConfigMetadata, type AutoEqEntry } from '../lib/api';
   import { clearDisabledFilters } from '../lib/disabledFiltersOverlay';
+  import { router } from '../lib/router';
+  import { setLoadedPreset } from '../state/presetStore';
 
   let configs: ConfigMetadata[] = [];
   let loading = false;
@@ -13,19 +15,37 @@
   let showSaveDialog = false;
   let newConfigName = '';
   let saveError: string | null = null;
+  let showRenameDialog = false;
+  let renameTargetId: string | null = null;
+  let renameName = '';
+  let renameError: string | null = null;
+  let importInputEl: HTMLInputElement;
+  let notice: string | null = null;
   let searchQuery = '';
   let searchInputElement: HTMLInputElement;
   let highlightedIndex = 0;
   let renderCount = 200;
   let rafId: number | null = null;
-  let showAutoEq = true;
+  let sourceFilter: 'all' | 'user' | 'autoeq' = 'all';
+
+  // ----- AutoEQ catalogue browser -----
+  let showAutoEqPanel = false;
+  let aeqQuery = '';
+  let aeqResults: AutoEqEntry[] = [];
+  let aeqTotal = 0;
+  let aeqSearching = false;
+  let aeqAdding: string | null = null;
+  let aeqError: string | null = null;
+  let aeqTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Rig filters so one does not have to scroll the whole catalogue. */
+  let aeqForm: 'all' | 'over-ear' | 'in-ear' = 'all';
 
   const BATCH_SIZE = 200;
   const INITIAL_RENDER = 200;
 
   // Filter configs by source (AutoEQ toggle) then by search query
   $: filteredConfigs = configs
-    .filter((config) => showAutoEq || config.source !== 'autoeq')
+    .filter((config) => sourceFilter === 'all' || (config.source ?? 'user') === sourceFilter)
     .filter((config) =>
       config.configName.toLowerCase().includes(searchQuery.toLowerCase())
     );
@@ -144,8 +164,15 @@
       // Initialize EqStore immediately with confirmed config
       initializeFromConfig(confirmedConfig);
 
+      // Record which preset is live so the EQ page can name it and detect edits.
+      setLoadedPreset(id, pipelineConfig.configName);
+
       selectedConfigId = id;
       console.log(`Loaded config: ${pipelineConfig.configName}`);
+
+      // Jump to the Parametric EQ page so the loaded curve is immediately visible.
+      // Done after initializeFromConfig so the EQ view mounts with fresh state.
+      router.navigate('/eq');
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to load config';
       console.error('Error loading config:', err);
@@ -158,6 +185,211 @@
     showSaveDialog = true;
     newConfigName = '';
     saveError = null;
+  }
+
+  /** Turn a preset name into a safe download filename. */
+  function presetFileName(name: string): string {
+    const slug = name
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return `camillaeq-preset-${slug || 'preset'}.json`;
+  }
+
+  /** Save one blob as a file download. */
+  function downloadJson(data: unknown, filename: string) {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  /**
+   * Export a single preset.
+   *
+   * Written in the same bundle shape as the library export — one entry — so the
+   * import path accepts it without a special case.
+   */
+  async function exportOne(id: string, name: string) {
+    notice = null;
+    try {
+      const cfg = await getConfig(id);
+      downloadJson(
+        {
+          format: 'camillaeq-presets',
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          configs: [{ id, ...cfg }],
+        },
+        presetFileName(name),
+      );
+      notice = `Exported "${name}".`;
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to export preset';
+    }
+  }
+
+  /**
+   * Search the AutoEQ catalogue.
+   *
+   * Debounced, and the server only sends back <limit> entries — the index never
+   * gets downloaded into the browser.
+   */
+  function queueAutoEqSearch() {
+    if (aeqTimer) clearTimeout(aeqTimer);
+    aeqTimer = setTimeout(() => void runAutoEqSearch(), 300);
+  }
+
+  async function runAutoEqSearch() {
+    aeqSearching = true;
+    aeqError = null;
+    try {
+      const { total, results } = await searchAutoEq(aeqQuery, 100);
+      aeqTotal = total;
+      aeqResults = results;
+    } catch (err) {
+      aeqError = err instanceof Error ? err.message : 'Search failed';
+      aeqResults = [];
+      aeqTotal = 0;
+    } finally {
+      aeqSearching = false;
+    }
+  }
+
+  /** Results after the local rig filter, so the list stays focused. */
+  $: aeqVisible = aeqResults.filter(
+    (e) => aeqForm === 'all' || e.rig.toLowerCase().includes(aeqForm)
+  );
+
+  /** Add a single AutoEQ device. Only that device's file is fetched. */
+  async function addAutoEq(entry: AutoEqEntry) {
+    aeqAdding = entry.path + entry.label;
+    aeqError = null;
+    try {
+      const result = await addAutoEqPreset(entry);
+      notice = `Added "${result.configName}" (${result.filters} filters).`;
+      await loadConfigsList();
+    } catch (err) {
+      aeqError = err instanceof Error ? err.message : 'Failed to add preset';
+    } finally {
+      aeqAdding = null;
+    }
+  }
+
+  function toggleAutoEqPanel() {
+    showAutoEqPanel = !showAutoEqPanel;
+    if (showAutoEqPanel && aeqResults.length === 0) void runAutoEqSearch();
+  }
+
+  /** Download every user preset as a single JSON bundle. */
+  async function handleExport() {
+    notice = null;
+    try {
+      const bundle = await exportConfigs();
+      if (!bundle.configs.length) {
+        notice = 'No presets to export.';
+        return;
+      }
+      downloadJson(bundle, `camillaeq-presets-${new Date().toISOString().slice(0, 10)}.json`);
+      notice = `Exported ${bundle.configs.length} preset${bundle.configs.length === 1 ? '' : 's'}.`;
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to export presets';
+    }
+  }
+
+  function pickImportFile() {
+    importInputEl?.click();
+  }
+
+  /** Read a bundle file and create its presets. Existing ones are never replaced. */
+  async function handleImportFile(event: Event) {
+    notice = null;
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = ''; // allow re-picking the same file
+    if (!file) return;
+
+    try {
+      const parsed = JSON.parse(await file.text());
+
+      // Accept a bundle, a bare array, or a single preset object.
+      const configs: Array<Record<string, any>> = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.configs)
+          ? parsed.configs
+          : parsed?.configName
+            ? [parsed]
+            : [];
+
+      if (!configs.length) {
+        error = 'That file does not contain any presets.';
+        return;
+      }
+
+      const result = await importConfigs(configs);
+      await loadConfigsList();
+
+      const parts = [`Imported ${result.created}`];
+      if (result.skipped) parts.push(`skipped ${result.skipped}`);
+      if (result.renamed.length) {
+        const names = result.renamed.map((r) => `"${r.to}"`).join(', ');
+        parts.push(`saved as ${names} to avoid duplicates`);
+      }
+      notice = parts.join('; ') + '.';
+    } catch (err) {
+      error = err instanceof Error
+        ? `Import failed: ${err.message}`
+        : 'Import failed: the file is not valid JSON';
+    }
+  }
+
+  function openRenameDialog(id: string, currentName: string) {
+    renameTargetId = id;
+    renameName = currentName;
+    renameError = null;
+    showRenameDialog = true;
+  }
+
+  function closeRenameDialog() {
+    showRenameDialog = false;
+    renameTargetId = null;
+    renameName = '';
+    renameError = null;
+  }
+
+  async function performRename() {
+    if (!renameTargetId) return;
+    const name = renameName.trim();
+    if (!name) {
+      renameError = 'Please enter a config name';
+      return;
+    }
+    renameError = null;
+    try {
+      await renameConfig(renameTargetId, name);
+      await loadConfigsList();
+      closeRenameDialog();
+    } catch (err) {
+      renameError = err instanceof Error ? err.message : 'Failed to rename config';
+    }
+  }
+
+  async function removeConfig(id: string, name: string) {
+    // Deleting a whole preset is not undoable here, so this one does ask.
+    if (!confirm(`Delete preset "${name}"?`)) return;
+    try {
+      await deleteConfig(id);
+      if (selectedConfigId === id) selectedConfigId = null;
+      await loadConfigsList();
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to delete config';
+    }
   }
 
   function closeSaveDialog() {
@@ -199,6 +431,9 @@
 
       // Reload configs list
       await loadConfigsList();
+
+      // The live config now corresponds to this preset, so it is not modified.
+      setLoadedPreset(id, newConfigName.trim());
 
       // Close dialog
       closeSaveDialog();
@@ -246,6 +481,34 @@
   <div class="toolbar">
     <div class="toolbar-left">
       <h1>Presets</h1>
+    </div>
+    <button
+      class="btn-secondary"
+      on:click={toggleAutoEqPanel}
+      disabled={loading}
+      title="Browse the AutoEQ catalogue and add a preset"
+    >
+      AutoEQ…{#if autoEqCount > 0}&nbsp;<span class="aeq-count">{autoEqCount} added</span>{/if}
+    </button>
+    <button class="btn-secondary" on:click={handleExport} disabled={loading} title="Download all presets as JSON">
+      Export
+    </button>
+    <button class="btn-secondary" on:click={pickImportFile} disabled={loading} title="Import presets from a JSON file">
+      Import
+    </button>
+    <input
+      class="file-input"
+      type="file"
+      accept="application/json,.json"
+      bind:this={importInputEl}
+      on:change={handleImportFile}
+    />
+    <button class="btn-primary" on:click={openSaveDialog} disabled={loading}>
+      Save Current
+    </button>
+  </div>
+
+    <div class="search-row">
       <div class="search-box">
         <input
           type="text"
@@ -269,18 +532,92 @@
           <span class="search-count">{filteredConfigs.length} of {configs.length}</span>
         {/if}
       </div>
+      <div class="source-filter" role="group" aria-label="Filter by preset source">
+        <button
+          class="source-chip"
+          class:active={sourceFilter === 'all'}
+          on:click={() => (sourceFilter = 'all')}
+        >All</button>
+        <button
+          class="source-chip"
+          class:active={sourceFilter === 'user'}
+          on:click={() => (sourceFilter = 'user')}
+        >Mine</button>
+        {#if autoEqCount > 0}
+          <button
+            class="source-chip"
+            class:active={sourceFilter === 'autoeq'}
+            on:click={() => (sourceFilter = 'autoeq')}
+          >AutoEQ {autoEqCount}</button>
+        {/if}
+      </div>
     </div>
-    <button 
-      class="btn-secondary" 
-      on:click={() => (showAutoEq = !showAutoEq)}
-      title={showAutoEq ? 'Hide AutoEQ presets' : 'Show AutoEQ presets'}
-    >
-      {showAutoEq ? 'Hide' : 'Show'} AutoEQ {#if autoEqCount > 0}({autoEqCount}){/if}
-    </button>
-    <button class="btn-primary" on:click={openSaveDialog} disabled={loading}>
-      Save Current
-    </button>
-  </div>
+
+  {#if showAutoEqPanel}
+    <div class="aeq-panel">
+      <div class="aeq-head">
+        <input
+          class="aeq-search"
+          type="search"
+          placeholder="Search the AutoEQ catalogue — e.g. HD 800, DT 770, AirPods Pro"
+          bind:value={aeqQuery}
+          on:input={queueAutoEqSearch}
+          autofocus
+        />
+        <select class="aeq-form" bind:value={aeqForm} title="Filter by fit">
+          <option value="all">All types</option>
+          <option value="over-ear">Over-ear</option>
+          <option value="in-ear">In-ear</option>
+        </select>
+        <button class="btn-secondary" on:click={() => (showAutoEqPanel = false)}>Close</button>
+      </div>
+
+      <div class="aeq-meta">
+        {#if aeqSearching}
+          Searching…
+        {:else if aeqError}
+          <span class="aeq-err">{aeqError}</span>
+        {:else}
+          {aeqTotal} match{aeqTotal === 1 ? '' : 'es'}
+          {#if aeqVisible.length < aeqResults.length}
+            · showing {aeqVisible.length} after filter
+          {/if}
+          {#if aeqTotal > aeqResults.length}
+            · showing first {aeqResults.length}
+          {/if}
+        {/if}
+      </div>
+
+      {#if aeqVisible.length > 0}
+        <ul class="aeq-list">
+          {#each aeqVisible as entry (entry.path + entry.label)}
+            <li class="aeq-row">
+              <div class="aeq-info">
+                <span class="aeq-label">{entry.label}</span>
+                <span class="aeq-src">{entry.source}{entry.rig ? ` · ${entry.rig}` : ''}</span>
+              </div>
+              <button
+                class="btn-secondary aeq-add"
+                on:click={() => addAutoEq(entry)}
+                disabled={aeqAdding !== null}
+              >
+                {aeqAdding === entry.path + entry.label ? 'Adding…' : 'Add'}
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {:else if !aeqSearching && !aeqError}
+        <div class="aeq-meta">No devices match that search.</div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if notice}
+    <div class="notice-banner">
+      <span>{notice}</span>
+      <button class="btn-text" on:click={() => (notice = null)}>Dismiss</button>
+    </div>
+  {/if}
 
   {#if error}
     <div class="error-banner">
@@ -330,31 +667,70 @@
               <span class="config-meta">{config.category}</span>
             {/if}
           </div>
-          <button
-            class="btn-load"
-            on:click|stopPropagation={() => loadConfig(config.id)}
-            disabled={loading}
-          >
-            Load
-          </button>
+          <div class="config-actions">
+            {#if !config.readOnly}
+              <button
+                class="btn-icon"
+                title="Rename preset"
+                aria-label="Rename {config.configName}"
+                on:click|stopPropagation={() => openRenameDialog(config.id, config.configName)}
+                disabled={loading}
+              >
+                ✎
+              </button>
+              <button
+                class="btn-icon"
+                title="Export this preset"
+                aria-label="Export {config.configName}"
+                on:click|stopPropagation={() => exportOne(config.id, config.configName)}
+                disabled={loading}
+              >
+                ↓
+              </button>
+              <button
+                class="btn-icon danger"
+                title="Delete preset"
+                aria-label="Delete {config.configName}"
+                on:click|stopPropagation={() => removeConfig(config.id, config.configName)}
+                disabled={loading}
+              >
+                ×
+              </button>
+            {/if}
+            <button
+              class="btn-load"
+              on:click|stopPropagation={() => loadConfig(config.id)}
+              disabled={loading}
+            >
+              Load
+            </button>
+          </div>
         </div>
       {/each}
     </div>
   {/if}
 </div>
 
+<svelte:window
+  on:keydown={(e) => {
+    if (e.key !== 'Escape') return;
+    if (showSaveDialog) closeSaveDialog();
+    if (showRenameDialog) closeRenameDialog();
+  }}
+/>
+
 {#if showSaveDialog}
-  <div 
+  <!--
+    Click-to-dismiss only when the backdrop itself is hit. Without the target
+    check, every click inside the dialog bubbled here and closed it. The
+    backdrop is not a button: a keydown handler on it also caught Space and
+    Enter typed into the name field.
+  -->
+  <div
     class="dialog-backdrop"
-    role="button"
-    tabindex="0"
-    aria-label="Close dialog"
-    on:click={closeSaveDialog}
-    on:keydown={(e) => {
-      if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        closeSaveDialog();
-      }
+    role="presentation"
+    on:click={(e) => {
+      if (e.target === e.currentTarget) closeSaveDialog();
     }}
   >
     <div 
@@ -398,6 +774,39 @@
   </div>
 {/if}
 
+{#if showRenameDialog}
+  <div
+    class="dialog-backdrop"
+    role="presentation"
+    on:click={(e) => { if (e.target === e.currentTarget) closeRenameDialog(); }}
+  >
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="rename-title">
+      <h2 id="rename-title">Rename Preset</h2>
+      <p class="dialog-help">Only the display name changes; the preset stays in place.</p>
+
+      {#if renameError}
+        <div class="dialog-error">{renameError}</div>
+      {/if}
+
+      <div class="form-group">
+        <label for="rename-name">Configuration Name</label>
+        <input
+          id="rename-name"
+          type="text"
+          bind:value={renameName}
+          disabled={loading}
+          on:keydown={(e) => e.key === 'Enter' && performRename()}
+        />
+      </div>
+
+      <div class="dialog-buttons">
+        <button class="btn-secondary" on:click={closeRenameDialog} disabled={loading}>Cancel</button>
+        <button class="btn-primary" on:click={performRename} disabled={loading}>Rename</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
   .presets-page {
     max-width: 900px;
@@ -422,8 +831,17 @@
     display: flex;
     align-items: center;
     gap: 1.5rem;
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
+  }
+
+  /* Search + source chips on their own row under the toolbar buttons */
+  .search-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: -0.5rem 0 1.25rem;
+    flex-shrink: 0;
   }
 
   h1 {
@@ -435,8 +853,8 @@
 
   .search-box {
     position: relative;
-    flex: 1;
-    max-width: 400px;
+    flex: 1 1 auto;
+    min-width: 200px;
   }
 
   .search-box input {
@@ -651,6 +1069,55 @@
   }
 
   /* Dialog */
+  .file-input {
+    display: none;
+  }
+
+  .notice-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.55rem 0.75rem;
+    margin: 0 0 0.75rem;
+    border: 1px solid var(--ui-border, rgba(128, 128, 128, 0.4));
+    border-radius: 6px;
+    font-size: 0.85rem;
+    opacity: 0.9;
+  }
+
+  .config-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .btn-icon {
+    width: 1.9rem;
+    height: 1.9rem;
+    padding: 0;
+    border: 1px solid var(--ui-border, rgba(128, 128, 128, 0.4));
+    border-radius: 6px;
+    background: transparent;
+    color: var(--foreground, inherit);
+    font-size: 0.95rem;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.65;
+    transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .btn-icon:hover:not(:disabled) {
+    opacity: 1;
+    border-color: var(--accent, #5b9dd9);
+    color: var(--accent, #5b9dd9);
+  }
+
+  .btn-icon.danger:hover:not(:disabled) {
+    border-color: #e06666;
+    color: #e06666;
+  }
+
   .dialog-backdrop {
     position: fixed;
     top: 0;
@@ -753,5 +1220,131 @@
   .btn-secondary:disabled {
     opacity: 0.5;
     cursor: not-allowed;
+  }
+
+  /* ----- AutoEQ catalogue panel ----- */
+  .aeq-panel {
+    margin: 0 0 12px;
+    padding: 12px;
+    border: 1px solid var(--border, #333);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.02);
+  }
+
+  .aeq-head {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .aeq-search {
+    flex: 1;
+    padding: 7px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border, #333);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+  }
+
+  .aeq-form {
+    padding: 7px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border, #333);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+  }
+
+  .aeq-meta {
+    margin-top: 8px;
+    font-size: 12px;
+    opacity: 0.7;
+  }
+
+  .aeq-err {
+    color: #e06c75;
+  }
+
+  .aeq-list {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+    max-height: 320px;
+    overflow-y: auto;
+  }
+
+  .aeq-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 4px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .aeq-row:last-child {
+    border-bottom: none;
+  }
+
+  .aeq-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .aeq-label {
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .aeq-src {
+    font-size: 11px;
+    opacity: 0.55;
+  }
+
+  .aeq-add {
+    flex: 0 0 auto;
+  }
+
+  .aeq-count {
+    font-size: 11px;
+    opacity: 0.6;
+    margin-left: 2px;
+  }
+
+
+
+  /* Segmented preset-source filter */
+  .source-filter {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--border, #333);
+    border-radius: 7px;
+  }
+
+  .source-chip {
+    padding: 4px 10px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    opacity: 0.65;
+    cursor: pointer;
+  }
+
+  .source-chip:hover {
+    opacity: 1;
+  }
+
+  .source-chip.active {
+    background: rgba(255, 255, 255, 0.1);
+    opacity: 1;
+    font-weight: 600;
   }
 </style>

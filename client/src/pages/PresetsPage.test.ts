@@ -49,17 +49,18 @@ describe('PresetsPage MVP-28 Implementation', () => {
     const componentPath = path.join(__dirname, 'PresetsPage.svelte');
     const source = fs.readFileSync(componentPath, 'utf-8');
 
-    // Verify AutoEQ toggle state
-    expect(source).toContain('showAutoEq');
+    // Verify the source filter state (replaced the old showAutoEq boolean so the
+    // control can live in the segmented All / Mine / AutoEQ switch)
+    expect(source).toContain('sourceFilter');
     
-    // Verify filter predicate uses source check
-    expect(source).toContain("config.source !== 'autoeq'");
+    // Verify filter predicate uses the source check
+    expect(source).toContain("(config.source ?? 'user') === sourceFilter");
     
     // Verify AutoEQ count is computed
     expect(source).toContain('autoEqCount');
     
-    // Verify toggle button exists in template
-    expect(source).toContain('showAutoEq ? \'Hide\' : \'Show\'');
+    // Verify the segmented source chips exist in the template
+    expect(source).toContain('source-chip');
     expect(source).toContain('AutoEQ');
   });
 
@@ -110,9 +111,9 @@ describe('PresetsPage MVP-28 Implementation', () => {
     const componentPath = path.join(__dirname, 'PresetsPage.svelte');
     const source = fs.readFileSync(componentPath, 'utf-8');
 
-    // Verify filter pipeline chains AutoEQ visibility then search
+    // Verify filter pipeline chains the source filter then the search
     expect(source).toContain('filteredConfigs = configs');
-    expect(source).toContain('.filter((config) => showAutoEq || config.source');
+    expect(source).toContain('.filter((config) => sourceFilter ===');
     expect(source).toContain('.filter((config) =>');
     expect(source).toContain('configName.toLowerCase()');
   });
