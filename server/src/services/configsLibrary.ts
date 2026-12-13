@@ -357,7 +357,7 @@ export class ConfigsLibrary {
       mtimeMs: stats.mtimeMs,
       size: stats.size,
       presetType: 'pipeline',
-      source: 'user',
+      source: (config as any).source === 'autoeq' ? 'autoeq' : 'user',
       readOnly: false,
     };
   }
